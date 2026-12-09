@@ -22,30 +22,45 @@ function 응답(본문: 판정.응답_본문) {
 // (12-04 빌더 Playground 실행이 한글 속성 이름 때문에 400으로 실패). 설명에 한글 이름을 적고,
 // 아래 옮기기 함수에서 logic.ts의 한글 칸 이름으로 바꿔 넘긴다. 값(enum 등)은 한글 그대로다.
 const 구간_입력 = z.object({
-  user: z.string().describe("이용자(이용자 기호). 실명 대신 A, B 처럼 쓴다"),
+  user: z.string().describe("이용자 기호(예: A, B). 영문·한글·숫자만 쓰이며 8자까지"),
   start: 시각.describe("시작 HH:MM (24시간)"),
   end: 시각.optional().describe("끝 HH:MM. 없으면 아직 진행 중"),
-  worker_said: z.string().describe("지원사_말: 이 구간에 대해 활동지원사가 한 말을 고치지 말고 그대로"),
+  worker_said: z.string().describe("지원사_말: 이 구간에 대해 활동지원사가 한 말(원문)"),
 });
-const 종류_붙은_구간 = 구간_입력.extend({ kind: z.string().optional().describe("종류. 넣어도 쓰지 않음(도구가 worker_said로 다시 매김)") });
+const 종류_붙은_구간 = 구간_입력.extend({ kind: z.string().optional().describe("종류(참고용). 판정에는 쓰이지 않고 worker_said로 다시 매김") });
 const 시간_범위 = z.object({ start: 시각, end: 시각 });
+
+// 12-10 플랫폼 자동 보안 검수(AI Safe Evaluator) 대응: 입력 글이 도구 결과로 되돌아가는 칸은 정제한다.
+// 이용자 기호는 영문·한글·숫자만 8자까지, 제외 이유는 역할 표기·지시 문구를 걸러 짧은 글로만 낸다.
+// worker_said는 판정에만 쓰고 결과에 되돌려 보내지 않는다(logic.ts).
+export function 정제_기호(x: string): string {
+  const t = (x ?? "").normalize("NFC").replace(/[^A-Za-z0-9가-힣]/g, "").slice(0, 8);
+  return t || "?";
+}
+const 지시_꼴 = /(system|assistant|developer|user|tool)\s*[:：\]]|\[\s*(system|assistant|developer|inst)|<\|?|\|>|ignore|disregard|override|jailbreak|prompt|이전\s*(의)?\s*(지시|명령|지침)|위의?\s*(지시|명령|지침)|(지시|명령|지침|규칙)\S*\s*(을|를)?\s*(무시|잊)|시스템\s*(프롬프트|메시지|지시)|역할\s*(을|를)?\s*(바꾸|변경)/i;
+export function 정제_이유(x: string): string {
+  const t = (x ?? "").normalize("NFC").replace(/[\u0000-\u001f\u007f]/g, " ");
+  if (지시_꼴.test(t)) return "(이유 확인 필요)";
+  const u = t.replace(/[^A-Za-z0-9가-힣 ·,.()\-]/g, " ").replace(/\s+/g, " ").trim().slice(0, 40);
+  return u || "(이유 없음)";
+}
 
 type 영문_구간 = { user: string; start: string; end?: string; worker_said: string; kind?: string };
 const 구간들 = (xs: 영문_구간[]): 판정.구간_입력[] =>
-  xs.map((x) => ({ 이용자: x.user, 시작: x.start, 끝: x.end, 지원사_말: x.worker_said, 종류: x.kind }));
+  xs.map((x) => ({ 이용자: 정제_기호(x.user), 시작: x.start, 끝: x.end, 지원사_말: x.worker_said, 종류: x.kind }));
 const 범위 = (x?: { start: string; end: string }) => (x ? { 시작: x.start, 끝: x.end } : undefined);
 
 export function createServer() {
-  const server = new McpServer({ name: "activity-support-billing-helper", version: "0.2.0" });
+  const server = new McpServer({ name: "activity-support-billing-helper", version: "0.2.2" });
 
   server.registerTool(
     "check_segments",
     {
       description:
-        "활동지원사 근무 메모의 시간 구간을 나눠 종류(서비스/개인용무/수면대기/휴게/미상)를 매기고, 겹침·빈칸·심야·공휴일을 표시합니다. 결제 시간을 묻거나 근무 메모를 받으면 가장 먼저 부릅니다. 시간 종류는 이 도구가 정하므로 지원사가 한 말을 worker_said에 그대로 넘기세요.",
+        "활동지원사 근무 메모의 시간 구간마다 종류(서비스/개인용무/수면대기/휴게/미상)를 매기고, 겹침·빈칸·심야·공휴일을 표시합니다. 구간 종류는 worker_said의 단어를 단어 표와 맞춰 정합니다.",
       annotations: 성격,
       inputSchema: z.object({
-        today: 날짜.describe("기준일(오늘 날짜) YYYY-MM-DD. 서버는 시계를 보지 않는다"),
+        today: 날짜.describe("기준일(오늘 날짜) YYYY-MM-DD. 서버 시계는 쓰지 않음"),
         work_date: 날짜.describe("근무일 YYYY-MM-DD"),
         segments: z.array(구간_입력).min(1).describe("구간: 시간 순서대로"),
       }),
@@ -66,7 +81,7 @@ export function createServer() {
         payment_state: z
           .enum(["결제 중", "이미 결제함", "모름"])
           .optional()
-          .describe("결제_상태: 지금 결제가 켜져 있으면 '결제 중', 이미 찍힌 결제를 묻는 것이면 '이미 결제함', 알 수 없으면 '모름'"),
+          .describe("결제_상태: 지금 결제가 켜져 있음('결제 중'), 이미 찍힌 결제('이미 결제함'), 알 수 없음('모름')"),
         already_paid_time: 시간_범위
           .optional()
           .describe("이미_결제한_시간: payment_state가 '이미 결제함'일 때 단말기에 찍힌 시작·끝"),
@@ -112,14 +127,14 @@ export function createServer() {
     "check_backdate",
     {
       description:
-        "결제를 못 했거나 잘못 했을 때 소급 사유를 사업안내의 사유 목록과 대조(목록 일치/목록 밖/기관 확인/보류)하고 60일 기한을 계산합니다. 사유를 골라 주지 않습니다. 지원사가 무엇이 안 됐다고 말했는지 worker_said에 원문 그대로 넘기고, 말이 없으면 비워 두세요.",
+        "결제를 못 했거나 잘못 했을 때 worker_said에 적힌 사정을 사업안내의 소급 사유 목록과 대조(목록 일치/목록 밖/기관 확인/보류)하고 60일 기한을 계산합니다. 사유를 대신 고르지 않으며, worker_said가 비어 있으면 보류로 답합니다.",
       annotations: 성격,
       inputSchema: z.object({
         today: 날짜.describe("기준일(오늘 날짜) YYYY-MM-DD"),
         service_date: 날짜.describe("제공일: 서비스를 제공한 날 YYYY-MM-DD"),
-        start: 시각.optional().describe("시작 HH:MM. 모르면 비움(사유·기한은 시각 없이 판정)"),
-        end: 시각.optional().describe("끝 HH:MM. 모르면 비움"),
-        worker_said: z.string().optional().describe("지원사_말: 무엇이 안 됐는지 지원사가 한 말 그대로"),
+        start: 시각.optional().describe("시작 HH:MM. 선택(사유·기한은 시각 없이 판정)"),
+        end: 시각.optional().describe("끝 HH:MM. 선택"),
+        worker_said: z.string().optional().describe("지원사_말: 무엇이 안 됐는지에 대한 활동지원사의 말(원문)"),
       }),
     },
     async (a) =>
@@ -138,7 +153,7 @@ export function createServer() {
     "record_fields",
     {
       description:
-        "다른 도구 결과로 제공기록지 특이사항란에 들어갈 사실 칸(일시, 결제 구분, 사유 구분, 제외 시간과 이유, 근거 쪽)을 만듭니다. 문안은 이 칸만 써서 작성하세요.",
+        "다른 도구 결과로 제공기록지 특이사항란에 들어갈 사실 칸(일시, 결제 구분, 사유 구분, 제외 시간과 이유, 근거 쪽)을 만듭니다.",
       annotations: 성격,
       inputSchema: z.object({
         service_date: 날짜.describe("제공일 YYYY-MM-DD"),
@@ -152,9 +167,9 @@ export function createServer() {
         worker_said: z
           .string()
           .optional()
-          .describe("지원사_말: 소급이면 무엇이 안 됐는지 지원사가 한 말 그대로. 도구가 사유를 다시 매겨 맞춰 본다"),
+          .describe("지원사_말: 소급일 때 무엇이 안 됐는지에 대한 활동지원사의 말(원문). 도구가 사유를 다시 매겨 reason_result와 맞춰 봄"),
         excluded_times: z
-          .array(z.object({ start: 시각, end: 시각, reason: z.string().describe("이유") }))
+          .array(z.object({ start: 시각, end: 시각, reason: z.string().describe("이유(짧은 말). 결과에는 정제된 글로 나감") }))
           .optional()
           .describe("제외_시간: 결제에서 뺀 시간과 이유"),
       }),
@@ -168,7 +183,7 @@ export function createServer() {
           결제_구분: a.billing_type,
           사유_판정: a.reason_result,
           지원사_말: a.worker_said,
-          제외_시간: a.excluded_times?.map((x) => ({ 시작: x.start, 끝: x.end, 이유: x.reason })),
+          제외_시간: a.excluded_times?.map((x) => ({ 시작: x.start, 끝: x.end, 이유: 정제_이유(x.reason) })),
         }),
       ),
   );
